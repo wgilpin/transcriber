@@ -130,6 +130,11 @@ final class Controller: NSObject, NSApplicationDelegate {
     var notesWindow: NotesWindow?
     var restarts = 0
 
+    // The catch-up worker lives exactly as long as the meeting does.
+    var liveWorker: Process?
+    var catchupPanel: CatchupPanel?
+    var catchupTimer: Timer?
+
     // kill(1) and a crash both skip applicationWillTerminate, so catch the
     // signal too - an orphaned detector keeps the lock and blocks the next launch.
     var signalSources: [DispatchSourceSignal] = []
@@ -141,6 +146,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             src.setEventHandler { [weak self] in
                 self?.quitting = true
                 self?.detector?.terminate()
+                self?.stopLiveWorker()
                 if let pid = self?.capturePID() { kill(pid, SIGTERM) }
                 exit(0)
             }
@@ -165,6 +171,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_: Notification) {
         quitting = true
         detector?.terminate()
+        stopLiveWorker()
         if let pid = capturePID() { kill(pid, SIGTERM) }
     }
 
@@ -248,18 +255,22 @@ final class Controller: NSObject, NSApplicationDelegate {
             meetURL = row["meet_url"] as? String
         case "CAPTURE":
             if let dir = row["dir"] as? String {
-                sessionDir = URL(fileURLWithPath: dir)
+                let url = URL(fileURLWithPath: dir)
+                sessionDir = url
                 recording = true
                 micMuted = false
+                startLiveWorker(url)
             }
         case "END":
             recording = false
+            stopLiveWorker()
             if let dir = sessionDir { transcribe(dir) }
             sessionDir = nil
             title = ""
             meetURL = nil
         case "DROPPED":
             recording = false
+            stopLiveWorker()
             title = ""
         default:
             break
@@ -280,6 +291,70 @@ final class Controller: NSObject, NSApplicationDelegate {
         kill(pid, SIGUSR1)
         micMuted.toggle()
         redraw()
+    }
+
+    // ── catch-up worker ─────────────────────────────────────────────────
+    // Resident for the meeting and no longer. The ASR model is several
+    // gigabytes, which is why the batch pass below is still one shot per
+    // finished session rather than a watcher that never goes away.
+    func startLiveWorker(_ dir: URL) {
+        stopLiveWorker()
+        let python = repoRoot.appendingPathComponent(".venv/bin/python")
+        let script = repoRoot.appendingPathComponent("session_watch.py")
+        guard FileManager.default.isExecutableFile(atPath: python.path),
+              FileManager.default.fileExists(atPath: script.path) else { return }
+
+        let p = Process()
+        p.executableURL = python
+        p.arguments = [script.path, "--live", dir.path, "--me", config.me]
+        p.currentDirectoryURL = repoRoot
+        // Its log goes where yours does, or a worker that never starts is a
+        // menu item that quietly does nothing.
+        if !FileManager.default.fileExists(atPath: appLogURL.path) {
+            FileManager.default.createFile(atPath: appLogURL.path, contents: nil)
+        }
+        if let fh = try? FileHandle(forWritingTo: appLogURL) {
+            fh.seekToEndOfFile()
+            p.standardOutput = fh
+            p.standardError = fh
+        }
+        do { try p.run(); liveWorker = p } catch {
+            lastNote = "could not start the catch-up worker"
+        }
+    }
+
+    func stopLiveWorker() {
+        catchupTimer?.invalidate()
+        catchupTimer = nil
+        liveWorker?.terminate()
+        liveWorker = nil
+    }
+
+    @objc func catchUp() {
+        guard let dir = sessionDir else { return }
+        if catchupPanel == nil { catchupPanel = CatchupPanel() }
+        catchupPanel?.waiting("Listening back over the last five minutes…")
+
+        let before = Set(catchupAnswers(dir))
+        FileManager.default.createFile(
+            atPath: dir.appendingPathComponent("catchup.request").path, contents: nil)
+
+        catchupTimer?.invalidate()
+        let deadline = Date().addingTimeInterval(90)
+        catchupTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
+            [weak self] t in
+            guard let self else { t.invalidate(); return }
+            if let fresh = catchupAnswers(dir).first(where: { !before.contains($0) }),
+               let body = try? String(contentsOf: fresh, encoding: .utf8) {
+                t.invalidate()
+                self.catchupPanel?.answer(body)
+            } else if Date() > deadline {
+                t.invalidate()
+                self.catchupPanel?.answer(catchupWorkerAlive(dir)
+                    ? "## No answer\n\nThe worker is running but did not reply in time."
+                    : "## Worker not running\n\nNothing is listening. Open the log to see why.")
+            }
+        }
     }
 
     // ── transcription ───────────────────────────────────────────────────
@@ -388,6 +463,13 @@ final class Controller: NSObject, NSApplicationDelegate {
         menu.addItem(mute)
         if micMuted {
             info("the far end still hears you")
+        }
+
+        if recording {
+            let catchup = NSMenuItem(title: "What did I miss…", action: #selector(catchUp),
+                                     keyEquivalent: "")
+            catchup.target = self
+            menu.addItem(catchup)
         }
 
         let micMenu = NSMenu()

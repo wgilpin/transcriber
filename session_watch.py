@@ -11,6 +11,7 @@ Imports transcribe.py rather than modifying it, so that file stays yours.
 import argparse
 import json
 import logging
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
+import catchup
 import transcribe as T
 
 DEFAULT_ROOT = Path.home() / "Documents" / "Recordings" / "meetingd"
@@ -412,6 +414,28 @@ def ensure_ollama(wait=40):
     return False
 
 
+def capture_live(root: Path) -> bool:
+    """True while some session is still recording.
+
+    The batch pass loads several gigabytes. Starting it during a call would put
+    a second copy of Parakeet on the GPU next to the live worker's, so the
+    notes for an earlier meeting wait until this one ends. A pidfile left by a
+    crashed capture does not count, or one crash would stop notes for good.
+    """
+    for d in root.iterdir():
+        pidfile = d / "capture.pid"
+        if not d.is_dir() or not pidfile.exists():
+            continue
+        try:
+            os.kill(int(pidfile.read_text().strip()), 0)
+            return True
+        except PermissionError:       # alive, just not ours to signal
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def pending(root: Path):
     for d in sorted(p for p in root.iterdir() if p.is_dir()):
         if not (d / "session.json").exists():
@@ -431,9 +455,20 @@ def main():
                     help="mic/far level below which matching speech is treated as bleed")
     ap.add_argument("--session", type=Path,
                     help="re-write the notes for one session folder, then exit")
+    ap.add_argument("--live", type=Path,
+                    help="serve catch-up requests for one session that is still recording")
     ap.add_argument("--once", action="store_true", help="process what is pending, then exit")
     ap.add_argument("--interval", type=int, default=30)
     args = ap.parse_args()
+
+    if args.live:
+        # No diarizer here. The two tracks already separate you from the far
+        # end, and pyannote is the heavier half of the pair.
+        logging.info("loading ASR for the live worker...")
+        asr = T.load_asr()
+        ensure_ollama()
+        catchup.serve(args.live, asr, args.me)
+        return
 
     if args.session:
         logging.info("loading models...")
@@ -452,14 +487,21 @@ def main():
     model, pipeline = load_models()
     ensure_ollama()
 
+    holding = False
     while True:
-        for d in pending(args.root):
-            logging.info("=== %s ===", d.name)
-            try:
-                process_session(d, model, pipeline, args.me, args.bleed_ratio)
-            except Exception as e:
-                logging.error("failed on %s: %s", d.name, e, exc_info=True)
-                (d / ".failed").write_text(str(e))
+        if capture_live(args.root):
+            if not holding:
+                logging.info("a meeting is recording; holding the batch pass")
+                holding = True
+        else:
+            holding = False
+            for d in pending(args.root):
+                logging.info("=== %s ===", d.name)
+                try:
+                    process_session(d, model, pipeline, args.me, args.bleed_ratio)
+                except Exception as e:
+                    logging.error("failed on %s: %s", d.name, e, exc_info=True)
+                    (d / ".failed").write_text(str(e))
         if args.once:
             return
         time.sleep(args.interval)

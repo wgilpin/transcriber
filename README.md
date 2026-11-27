@@ -22,6 +22,7 @@ It's designed for anyone who needs to process meeting audio efficiently, turning
   - Cleans up short, unassigned speech segments between known speakers.
 
 - **Batch Processing**: Can process a single audio file or an entire directory of them in one go.
+- **"What did I miss"**: During a meeting, a menu bar item summarises the last five minutes in about five seconds, so you can come back to a call without asking anyone to repeat themselves.
 
 ## Requirements
 
@@ -141,3 +142,66 @@ The following models can be configured at the top of the `transcribe.py` script:
 - `ASR_MODEL`: The speech recognition model (e.g., `mlx-community/parakeet-tdt-0.6b-v3`).
 - `DIARIZATION_MODEL`: The Pyannote diarization model from Hugging Face.
 - `OLLAMA_MODEL`: The model name to be used with your local Ollama instance.
+
+
+## What did I miss
+
+While a meeting records, the menu bar app runs a worker that answers one
+question: what is this conversation about right now? Pick **What did I miss…**
+and a panel shows a short paragraph about five seconds later.
+
+### How it reads a meeting that has not finished
+
+The recording is already on disk and still growing, so nothing is cut into
+segments. `catchup.py` seeks to the last five minutes of `far.wav` and
+`mic.wav` by byte offset, worked out from the size of the file rather than the
+length in the WAV header, which stays stale until capture closes it. Both files
+end at the present moment whatever time each one started, so the two tails
+cover the same window and no clock has to line them up.
+
+Neither track is diarized. The mic is you by definition and the far track is
+everyone else, which is enough to label a five minute excerpt, and it leaves
+out the slowest model in the pipeline. A track with nothing above -40 dBFS is
+skipped rather than transcribed, which is the usual case for your own mic at
+the moment you ask what you missed.
+
+### Why the worker only lives for the meeting
+
+`meetingd` starts the worker when capture starts and stops it when capture
+stops, so Parakeet and the LLM occupy memory during a call and never between
+calls. The model load overlaps the first minute of the meeting, and the LLM is
+warmed with a throwaway prompt at startup, so the first press costs the same as
+the tenth. If capture dies without `meetingd` noticing, the worker sees the
+dead pidfile and exits on its own.
+
+The batch pass that writes the notes holds off while any capture is live,
+because two copies of Parakeet on the GPU is the one way this feature could
+spoil the recording it depends on.
+
+### Models
+
+| Path | Model | Resident | Answer |
+|---|---|---|---|
+| Live catch-up | `ifm/k2-horizon:3.7b` | 4.7 GB | ~5s |
+| Meeting notes | `gemma4:26b` | 19 GB | after the call |
+
+The catch-up model is small because it stays loaded through the whole meeting
+next to Parakeet, Chrome and the video stream. `gemma4:26b` answers the same
+question slightly faster, but holding 19 GB for an hour to save a second is the
+wrong trade on a 48 GB machine. Thinking is switched off: with it on, both
+small models spend their entire token budget reasoning and one never reaches an
+answer at all.
+
+```bash
+ollama pull ifm/k2-horizon:3.7b
+```
+
+### Running the worker by hand
+
+```bash
+python session_watch.py --live ~/Documents/Recordings/meetingd/<session> --me Bill
+```
+
+Then `touch <session>/catchup.request` and read the `catchup-<time>.md` it
+writes next to it. The app does exactly this, and watches `worker.alive` to
+tell a worker that died from one that is still thinking.
