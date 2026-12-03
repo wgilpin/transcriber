@@ -144,6 +144,62 @@ The following models can be configured at the top of the `transcribe.py` script:
 - `OLLAMA_MODEL`: The model name to be used with your local Ollama instance.
 
 
+## Starting at login
+
+`build.sh` leaves the menu bar app in `detector/`, and nothing installs it
+anywhere else, because the app reads `meetingd` and `Capture.app` from its own
+directory. A LaunchAgent that opens the bundle by path therefore keeps working
+across rebuilds, while an entry in Login Items can lose the app, because
+`build.sh` deletes the bundle and signs a new one every time.
+
+Write `~/Library/LaunchAgents/com.bgilpin.meetingnotes.plist` with the path
+changed to your own checkout:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bgilpin.meetingnotes</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-a</string>
+    <string>/Users/you/Projects/meeting-notes/detector/MeetingNotes.app</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+```
+
+Load it once, and it starts the app at every login after that:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.bgilpin.meetingnotes.plist
+```
+
+`open -a` hands the bundle to LaunchServices instead of a direct exec of the
+binary, so the app keeps its bundle identity and the microphone, audio and
+calendar prompts are attributed to `com.bgilpin.meetingnotes` rather than to
+launchd. The job is one shot: `launchctl print gui/$(id -u)/com.bgilpin.meetingnotes`
+reports `state = not running` with `last exit code = 0` once `open` has handed
+the app over, which is success and not a crash.
+
+There is no `KeepAlive`, so **Quit** in the menu stays quit until you log in
+again. To stop the app from starting at all:
+
+```bash
+launchctl bootout gui/$(id -u)/com.bgilpin.meetingnotes
+```
+
+Two things this does not solve. The agent runs at login rather than at boot,
+because a menu bar needs a window server session to appear in. A rebuild
+changes the ad-hoc signature, so macOS asks again for microphone, screen
+recording and calendar access, and the agent itself survives it by naming a
+path rather than a signature.
+
 ## What did I miss
 
 While a meeting records, the menu bar app runs a worker that answers one
