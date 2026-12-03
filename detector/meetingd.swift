@@ -60,6 +60,16 @@ func micHolders() -> [Holder] {
     }
 }
 
+/// Processes playing audio out. A meeting that mutes you on the way in takes no
+/// mic at all, and the far side playing is the only sign CoreAudio gives you.
+func speakerHolders() -> [Holder] {
+    processObjects().compactMap { o in
+        guard (u32Prop(o, kAudioProcessPropertyIsRunningOutput) ?? 0) != 0 else { return nil }
+        return Holder(bundle: stringProp(o, kAudioProcessPropertyBundleID) ?? "unknown",
+                      pid: pidProp(o) ?? -1)
+    }
+}
+
 // ───────────────────────── Calendar: what meeting is this ─────────────────────────
 
 struct Meeting {
@@ -128,16 +138,27 @@ func meetCode(_ s: String) -> String? {
 var tabReadFailed = false
 
 func liveMeetTabs() -> [LiveCall] {
+    // One Apple event per window, not one per tab. Walking a window of 200
+    // tabs took six seconds and lost the race with Chrome whenever a tab
+    // closed mid-walk: "Invalid index (-1719)" failed the whole read, and the
+    // meeting fell back to a calendar guess. Read each window's URLs and
+    // titles as two lists, and skip a window that changes under us.
     let src = """
     tell application "Google Chrome"
       set out to ""
       repeat with w in windows
-        repeat with t in tabs of w
-          set u to URL of t
-          if u contains "meet.google.com/" then
-            set out to out & u & "<|>" & (title of t) & linefeed
+        try
+          set us to URL of every tab of w
+          set ts to title of every tab of w
+          if (count of us) = (count of ts) then
+            repeat with i from 1 to count of us
+              set u to item i of us
+              if u contains "meet.google.com/" then
+                set out to out & u & "<|>" & (item i of ts) & linefeed
+              end if
+            end repeat
           end if
-        end repeat
+        end try
       end repeat
       return out
     end tell
@@ -174,17 +195,33 @@ func liveMeetTabs() -> [LiveCall] {
 final class TabCache: @unchecked Sendable {
     private let lock = NSLock()
     private var tabs: [LiveCall] = []
+    private var stamp = Date.distantPast
+    /// A read that failed says nothing about whether a call is live, so the
+    /// last good answer stands for a while. Older than this it is a guess.
+    private let holdFor: TimeInterval = 30
     var current: [LiveCall] {
-        get { lock.lock(); defer { lock.unlock() }; return tabs }
-        set { lock.lock(); tabs = newValue; lock.unlock() }
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(stamp) <= holdFor ? tabs : []
     }
+    func store(_ t: [LiveCall]) { lock.lock(); tabs = t; stamp = Date(); lock.unlock() }
 }
 let tabCache = TabCache()
+
+/// Chrome drops a read now and then. Try again before you believe it.
+func liveMeetTabsRetrying(_ attempts: Int = 3) -> [LiveCall] {
+    for i in 0 ..< attempts {
+        let t = liveMeetTabs()
+        if !tabReadFailed { return t }
+        if i + 1 < attempts { Thread.sleep(forTimeInterval: 0.5) }
+    }
+    return []
+}
 
 func startTabWatcher() {
     Thread.detachNewThread {
         while true {
-            tabCache.current = liveMeetTabs()
+            let t = liveMeetTabs()
+            if !tabReadFailed { tabCache.store(t) }
             Thread.sleep(forTimeInterval: 2)
         }
     }
@@ -407,6 +444,10 @@ var state: State = .idle
 var micMissingSince: Date?
 let endGrace: TimeInterval = Double(argValue("--end-grace") ?? "") ?? 6
 var currentKey: String?
+// A name that comes from the calendar alone has to hold before we act on it.
+var pendingKey: String?
+var pendingSince = Date.distantPast
+let lowConfidenceHold: TimeInterval = Double(argValue("--rename-hold") ?? "") ?? 20
 var segments = 0
 
 func cleanTitle(_ t: String) -> String {
@@ -455,6 +496,26 @@ func describe(_ r: Resolved) -> String {
     return r.title + u + (r.confident ? "" : "   [low confidence: \(r.source)]")
 }
 
+/// The Meet room you have on screen, which is what keeps Chrome's music and
+/// video out of the meeting log. An invite for the room is the better answer,
+/// so look there first, but a room tab counts on its own: most calls here
+/// never match an invite. `slack` reaches back for a meeting that has run past
+/// the end of its invite.
+func roomOnScreen(at now: Date, slack: TimeInterval = 0) -> String? {
+    let codes = tabCache.current.compactMap { meetCode($0.url) }
+    guard !codes.isEmpty else { return nil }
+    var events = cal.inProgress(at: now)
+    if slack > 0 { events += cal.inProgress(at: now.addingTimeInterval(-slack)) }
+    for m in events {
+        if let c = m.meetURL.flatMap(meetCode), codes.contains(c) { return c }
+    }
+    return codes.first
+}
+
+func chromeIsPlaying() -> Bool {
+    speakerHolders().contains { $0.bundle.hasPrefix("com.google.Chrome") }
+}
+
 // One detector per machine. Two of them double every event, lose each other's
 // writes to the shared log - seekToEndOfFile is not atomic across processes -
 // and reap each other's captures. An instance left running overnight is easy to
@@ -481,7 +542,7 @@ if lockFD < 0 {
 // else - a finished call, a crash, a different room - is debris.
 if captureEnabled, let dirs = try? FileManager.default.contentsOfDirectory(
         at: URL(fileURLWithPath: recordingRoot), includingPropertiesForKeys: nil) {
-    let liveCodes = Set(liveMeetTabs().compactMap { meetCode($0.url) })
+    let liveCodes = Set(liveMeetTabsRetrying().compactMap { meetCode($0.url) })
     var running: [(dir: URL, pid: pid_t, code: String?, started: Date)] = []
 
     for d in dirs {
@@ -553,16 +614,30 @@ while true {
     let live = micHolders().filter { h in
         h.bundle != "unknown" && !ignored.contains(where: { h.bundle.hasPrefix($0) })
     }
+    // Muted in a large meeting you hold no mic, so the call would never start,
+    // and muting mid-call would end it six seconds later. The far side playing
+    // through Chrome stands in for the mic. Once the meeting is under way the
+    // room on screen is enough on its own, because a long silence in a meeting
+    // is not the end of it.
+    var holding = live
+    if live.isEmpty {
+        let inMeeting: Bool = { if case .meeting = state { return true }; return false }()
+        if let room = roomOnScreen(at: now, slack: inMeeting ? 15 * 60 : 0),
+           (inMeeting && currentKey == room) || chromeIsPlaying() {
+            holding = [Holder(bundle: "com.google.Chrome", pid: -1)]
+        }
+    }
 
     switch state {
     case .idle:
-        if let h = live.first {
+        if let h = holding.first {
             state = .candidate(now)
-            emit("CANDIDATE", "\(h.bundle) took the mic", ["bundle": h.bundle, "pid": Int(h.pid)])
+            let how = h.pid < 0 ? "is playing a call you are muted in" : "took the mic"
+            emit("CANDIDATE", "\(h.bundle) \(how)", ["bundle": h.bundle, "pid": Int(h.pid)])
         }
 
     case .candidate(let since):
-        if live.isEmpty {
+        if holding.isEmpty {
             state = .idle
             emit("DROPPED", "mic released after \(hms(now.timeIntervalSince(since))) — not a meeting")
         } else {
@@ -571,7 +646,7 @@ while true {
             if let r, r.confident {
                 state = .meeting(since); segments = 1; currentKey = r.key
                 emit("MEETING", describe(r), fields(r))
-                startCapture(r, holder: live.first?.bundle ?? "com.google.Chrome")
+                startCapture(r, holder: holding.first?.bundle ?? "com.google.Chrome")
             } else if heldLongEnough {
                 state = .meeting(since); segments = 1
                 if let r {
@@ -582,7 +657,7 @@ while true {
                     emit("MEETING", "unidentified call (no Meet tab, no calendar match)",
                          ["source": "duration", "confident": false])
                 }
-                startCapture(r, holder: live.first?.bundle ?? "com.google.Chrome")
+                startCapture(r, holder: holding.first?.bundle ?? "com.google.Chrome")
                 if tabReadFailed {
                     emit("NO TABS", "could not read Chrome tabs — grant Automation access for accurate naming")
                 }
@@ -590,7 +665,7 @@ while true {
         }
 
     case .meeting(let since):
-        if live.isEmpty {
+        if holding.isEmpty {
             // Chrome's audio processes churn mid-call. Ending on a single empty
             // poll cut a meeting one second after it started.
             if micMissingSince == nil { micMissingSince = now }
@@ -603,11 +678,23 @@ while true {
             currentKey = nil; segments = 0; micMissingSince = nil
         } else {
             micMissingSince = nil          // mic is back; it was only a blip
-            if let r = resolve(at: now), r.confident, r.key != currentKey {
-                currentKey = r.key; segments += 1
-                var f = fields(r); f["segment"] = segments
-                emit("SPLIT HINT", "moved to: \(describe(r))", f)
-                addMark("split", f)
+            // Chrome keeps the mic through the gap between back-to-back calls,
+            // so the mic going quiet is not a boundary: the identity changing
+            // is. A confident change (a live Meet room) splits at once, while a
+            // calendar-only guess must hold, or two overlapping invites would
+            // saw one meeting in half.
+            if let r = resolve(at: now), r.key != currentKey {
+                let held = now.timeIntervalSince(pendingSince) >= lowConfidenceHold
+                if !r.confident && pendingKey != r.key {
+                    pendingKey = r.key; pendingSince = now
+                } else if r.confident || held {
+                    currentKey = r.key; segments += 1; pendingKey = nil
+                    var f = fields(r); f["segment"] = segments
+                    emit("SPLIT HINT", "moved to: \(describe(r))", f)
+                    addMark("split", f)
+                }
+            } else {
+                pendingKey = nil
             }
         }
     }

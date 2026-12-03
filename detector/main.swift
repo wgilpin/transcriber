@@ -308,6 +308,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         p.executableURL = python
         p.arguments = [script.path, "--live", dir.path, "--me", config.me]
         p.currentDirectoryURL = repoRoot
+        p.environment = toolPath()
         // Its log goes where yours does, or a worker that never starts is a
         // menu item that quietly does nothing.
         if !FileManager.default.fileExists(atPath: appLogURL.path) {
@@ -357,6 +358,20 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Started by launchd the app inherits PATH=/usr/bin:/bin:/usr/sbin:/sbin,
+    /// and the transcriber then dies with "FFmpeg is not installed or not in
+    /// your PATH" and leaves .failed behind. Started from a shell it inherits
+    /// yours and works, which is why this only bites some of the time. Hand
+    /// the children a PATH that holds Homebrew either way.
+    func toolPath() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let have = (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+            .split(separator: ":").map(String.init)
+        let want = ["/opt/homebrew/bin", "/usr/local/bin"]
+        env["PATH"] = (have + want.filter { !have.contains($0) }).joined(separator: ":")
+        return env
+    }
+
     // ── transcription ───────────────────────────────────────────────────
     // One shot per finished session rather than a resident watcher: the models
     // are several gigabytes and would sit in memory all day between meetings.
@@ -372,6 +387,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         p.executableURL = python
         p.arguments = [script.path, "--once", "--me", config.me]
         p.currentDirectoryURL = repoRoot
+        p.environment = toolPath()
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         p.terminationHandler = { [weak self] proc in
