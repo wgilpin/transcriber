@@ -35,7 +35,19 @@ func stringProp(_ o: AudioObjectID, _ sel: AudioObjectPropertySelector) -> Strin
     return v as String
 }
 
-struct Mic { let name: String; let external: Bool }
+struct Mic { let name: String; let external: Bool; let isDefault: Bool }
+
+/// The input macOS is set to, which is also the one the meeting app opens.
+/// The menu marks it, because "external" turned out to be a poor guide: a dock
+/// enumerated first and won that guess for weeks of silent recordings.
+func defaultInputDevice() -> AudioObjectID? {
+    var a = paddr(kAudioHardwarePropertyDefaultInputDevice)
+    var dev = AudioObjectID(kAudioObjectUnknown)
+    var sz = UInt32(MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sysObj, &a, 0, nil, &sz, &dev) == noErr,
+          dev != kAudioObjectUnknown else { return nil }
+    return dev
+}
 
 func inputDevices() -> [Mic] {
     var a = paddr(kAudioHardwarePropertyDevices)
@@ -45,6 +57,7 @@ func inputDevices() -> [Mic] {
     guard AudioObjectGetPropertyData(sysObj, &a, 0, nil, &size, &ids) == noErr else { return [] }
 
     var out: [Mic] = []
+    let def = defaultInputDevice()
     for d in ids {
         var ca = paddr(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput)
         var csz: UInt32 = 0
@@ -57,7 +70,8 @@ func inputDevices() -> [Mic] {
         let t = u32Prop(d, kAudioDevicePropertyTransportType) ?? kAudioDeviceTransportTypeUnknown
         let external = ![kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeVirtual,
                          kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeUnknown].contains(t)
-        out.append(Mic(name: stringProp(d, kAudioObjectPropertyName) ?? "device \(d)", external: external))
+        out.append(Mic(name: stringProp(d, kAudioObjectPropertyName) ?? "device \(d)",
+                       external: external, isDefault: d == def))
     }
     return out
 }
@@ -489,14 +503,16 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
 
         let micMenu = NSMenu()
-        let auto = NSMenuItem(title: "Automatic (prefer external)",
+        let auto = NSMenuItem(title: "Automatic (follow system default)",
                               action: #selector(pickMic(_:)), keyEquivalent: "")
         auto.target = self
         auto.state = config.mic == nil ? .on : .off
         micMenu.addItem(auto)
         micMenu.addItem(.separator())
         for d in inputDevices() {
-            let i = NSMenuItem(title: d.name + (d.external ? "  ·  external" : ""),
+            let note = d.isDefault ? "  ·  system default"
+                                   : (d.external ? "  ·  external" : "")
+            let i = NSMenuItem(title: d.name + note,
                                action: #selector(pickMic(_:)), keyEquivalent: "")
             i.target = self
             i.representedObject = d.name

@@ -64,6 +64,18 @@ func inputDevices() -> [(id: AudioObjectID, name: String, transport: UInt32)] {
     return out
 }
 
+/// The input device macOS itself is set to - the one the meeting app opens when
+/// you speak. Following it is the whole point: "external" is a guess, and a
+/// dock or monitor that exposes a USB input nobody speaks into wins that guess.
+func defaultInputDevice() -> AudioObjectID? {
+    var a = paddr(kAudioHardwarePropertyDefaultInputDevice)
+    var dev = AudioObjectID(kAudioObjectUnknown)
+    var sz = UInt32(MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sysObj, &a, 0, nil, &sz, &dev) == noErr,
+          dev != kAudioObjectUnknown else { return nil }
+    return dev
+}
+
 func defaultOutputUID() -> String? {
     for sel in [kAudioHardwarePropertyDefaultSystemOutputDevice,
                 kAudioHardwarePropertyDefaultOutputDevice] {
@@ -110,10 +122,24 @@ func chooseMic(_ want: String?) -> (id: AudioObjectID, name: String, why: String
         }
         print("no input device matching '\(want)' — falling back")
     }
-    if let m = devices.first(where: { isExternal($0.transport) }) {
-        return (m.id, m.name, "external")
+    // The system default first. Picking the first external device instead cost
+    // us every word we said on a run of calls: a USB dock enumerated ahead of
+    // the real mic, offered an input that carries nothing, and the mic track
+    // held 50 minutes of a 0.001 noise floor while the far end recorded fine.
+    if let d = defaultInputDevice(), let m = devices.first(where: { $0.id == d }) {
+        // BlackHole and the Zoom and FL Studio drivers all present themselves as
+        // inputs, and routing work leaves one of them as the default for days.
+        // None of them carries a voice, so the default is worth following only
+        // when it is real hardware.
+        if m.transport != kAudioDeviceTransportTypeVirtual {
+            return (m.id, m.name, "system default input")
+        }
+        print("system default input '\(m.name)' is a virtual device — looking for hardware")
     }
-    return nil       // nothing plugged in: the system default is as good as it gets
+    if let m = devices.first(where: { isExternal($0.transport) }) {
+        return (m.id, m.name, "external — no system default input")
+    }
+    return nil
 }
 
 if args.contains("--list-mics") {
@@ -154,6 +180,7 @@ let pidFile = sessionDir.appendingPathComponent("capture.pid")
 try? String(ProcessInfo.processInfo.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
 
 let engine = AVAudioEngine()
+var micDeviceName: String?
 var micFile: AVAudioFile?
 var micAllowed = false
 let writeQ = DispatchQueue(label: "meetingd.write")
@@ -251,6 +278,10 @@ final class Counters: @unchecked Sendable {
     var micFrames: Int64 = 0
     var micPeak: Float = 0
     var micEverNonZero = false
+    // Loudest sample on each track for the whole session, kept so a mic that
+    // was never really connected can be told apart from one you stayed quiet on.
+    var micMax: Float = 0
+    var farMax: Float = 0
 }
 let counters = Counters()
 
@@ -276,6 +307,7 @@ guard AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil, { _, inData, _, _,
     for i in 0..<(frames * Int(b.mNumberChannels)) { peak = max(peak, abs(s[i])) }
     counters.lock.lock()
     counters.farFrames += Int64(frames); counters.farPeak = max(counters.farPeak, peak)
+    counters.farMax = max(counters.farMax, peak)
     counters.lock.unlock()
 
     writeQ.async { try? farFile?.write(from: buf) }
@@ -304,6 +336,7 @@ func setUpMic() {
                                       UInt32(MemoryLayout<AudioDeviceID>.size))
         print(st == noErr ? "mic device: \(picked.name) (\(picked.why))"
                           : "could not select '\(picked.name)': OSStatus \(st)")
+        if st == noErr { micDeviceName = picked.name }
     }
     // Speakers mean the far end bleeds into the mic. macOS's own voice
     // processing cancels it, using system output as the reference signal.
@@ -329,7 +362,8 @@ func setUpMic() {
     }
     if picked == nil {
         let name = AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown"
-        print("mic device: \(name) (system default — nothing external plugged in)")
+        micDeviceName = name
+        print("mic device: \(name) (AVFoundation default — CoreAudio named none)")
     }
     do {
         micFile = try AVAudioFile(forWriting: micURL,
@@ -345,6 +379,7 @@ func setUpMic() {
             }
             counters.lock.lock()
             counters.micPeak = micPaused != 0 ? 0 : max(counters.micPeak, peak)
+            if micPaused == 0 { counters.micMax = max(counters.micMax, peak) }
             if peak > 0 { counters.micEverNonZero = true }
             counters.micFrames += Int64(buf.frameLength)
             counters.lock.unlock()
@@ -404,6 +439,11 @@ signal(SIGTERM) { _ in stopFlag = 1 }
 signal(SIGUSR1) { _ in micPaused = micPaused == 0 ? 1 : 0 }
 
 var micZeroWarned = false
+var micDeadWarned = false
+// Long enough that a quiet opening does not trip it, short enough to still
+// save most of a meeting if you are watching the log.
+let deadMicAfter: TimeInterval = 120
+let deadMicLevel: Float = 0.05
 // Spans of the recording where the mic was muted, as offsets in seconds. The
 // transcript has a gap there and should be able to say why, rather than leave
 // it looking like you sat in silence.
@@ -450,6 +490,37 @@ while stopFlag == 0 {
                   """)
         }
     }
+    // Exact zero is the rare failure. The common one is an input that is wired
+    // up and carries nothing but its own hiss, which passes the test above and
+    // leaves you out of your own transcript. Two minutes into a call the far
+    // end has spoken, so a mic still sitting under a noise floor is the wrong
+    // device, not a quiet room.
+    if !micDeadWarned, micAllowed, Date().timeIntervalSince(started) > deadMicAfter {
+        counters.lock.lock()
+        let mx = counters.micMax, fx = counters.farMax
+        counters.lock.unlock()
+        if mx < deadMicLevel && fx > 0.1 {
+            micDeadWarned = true
+            // Our own aggregate and tap devices show up as inputs. Listing them
+            // back as something to choose would be advice to record nothing.
+            let others = inputDevices().map { $0.name }
+                .filter { !$0.hasPrefix("CADefaultDeviceAggregate") && $0 != "meetingd-capture" }
+                .joined(separator: ", ")
+            let cause = mx == 0
+                ? "Every sample is a hard zero, so macOS is muting us: the TCC grant is stale."
+                : "That input carries only its own hiss, so it is probably a dock or a monitor."
+            print("""
+
+                  WARNING: '\(micDeviceName ?? "the mic")' has carried nothing but
+                  noise for \(Int(deadMicAfter))s (peak \(String(format: "%.4f", mx))) while the far
+                  end is loud. You are probably not being recorded.
+                  \(cause)
+                  Set the input in System Settings > Sound > Input, or pass
+                  --mic <name>. Inputs here: \(others)
+
+                  """)
+        }
+    }
 }
 
 AudioDeviceStop(aggID, procID)
@@ -475,6 +546,9 @@ var sidecar: [String: Any] = [
     "aec": useAEC,
     "mic_muted": mutes + (mutedSince.map { [[$0, ended.timeIntervalSince(started)]] } ?? []),
     "mic_frames": counters.micFrames,
+    "mic_device": micDeviceName ?? NSNull(),
+    "mic_peak": counters.micMax,
+    "far_peak": counters.farMax,
     "mic_started": micStarted.map { iso.string(from: $0) } ?? NSNull(),
     "far_started": farStarted.map { iso.string(from: $0) } ?? NSNull(),
 ]

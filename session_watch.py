@@ -215,7 +215,8 @@ def segments_for(session, meeting, marks):
     return segs
 
 
-def write_note(d: Path, i: int, segs: list, seg: dict, words: list, dropped: int, marks: list):
+def write_note(d: Path, i: int, segs: list, seg: dict, words: list, dropped: int, marks: list,
+               notice: str | None = None):
     """One note for one meeting. Word times are already rebased to its start."""
     transcript = T.format_final_transcript(words)
     summary = T.get_llm_summary_and_actions(transcript)
@@ -243,6 +244,8 @@ def write_note(d: Path, i: int, segs: list, seg: dict, words: list, dropped: int
             for m in other:
                 f.write(f"- `{m.get('ts','')}` {m.get('mark','')}: {m.get('title','')}\n")
             f.write("\n")
+        if notice:
+            f.write(f"> **{notice}**\n\n")
         if dropped:
             f.write(f"*{dropped} mic utterance(s) removed as speaker bleed.*\n\n")
         f.write("---\n\n## Full Transcript\n\n")
@@ -338,12 +341,26 @@ def process_session(d: Path, model, pipeline, me: str, ratio_threshold: float):
             logging.warning("far track dead for %.0fs in %d span(s) - %d utterance(s) "
                             "could not be attributed", total, len(dead), orphaned)
 
+    # A mic track that recorded nothing leaves a transcript of the far end
+    # alone, which reads as a meeting you sat through in silence. Nothing
+    # downstream can recover the words, so the note has to say they are gone.
+    notice = None
+    if mic.exists() and not mic_utts:
+        reason = ""
+        if session.get("mic_device"):
+            reason = f" The capture used '{session['mic_device']}'."
+        notice = ("Your microphone track is empty, so nothing you said is in this "
+                  "transcript. Only the far end was recorded." + reason +
+                  " Check System Settings > Sound > Input.")
+        logging.warning("mic track produced no speech - %s is missing from this note", me)
+
     merged = [w for u in mic_utts for w in u["words"]] + far_words
     merged.sort(key=lambda w: w["start"])
-    return write_notes(d, session, meeting, merged, dropped)
+    return write_notes(d, session, meeting, merged, dropped, notice)
 
 
-def write_notes(d: Path, session: dict, meeting: dict, merged: list, dropped: list):
+def write_notes(d: Path, session: dict, meeting: dict, merged: list, dropped: list,
+                notice: str | None = None):
     marks = []
     mf = d / "marks.jsonl"
     if mf.exists():
@@ -361,7 +378,7 @@ def write_notes(d: Path, session: dict, meeting: dict, merged: list, dropped: li
             logging.info("segment %d (%s): no speech, skipped", i, seg.get("title") or "untitled")
             continue
         n = sum(1 for u in dropped if seg["start"] <= u["start"] < seg["end"])
-        notes.append(write_note(d, i, segs, seg, words, n, marks))
+        notes.append(write_note(d, i, segs, seg, words, n, marks, notice))
 
     (d / ".processed").write_text("\n".join(x.name for x in notes))
     return notes
