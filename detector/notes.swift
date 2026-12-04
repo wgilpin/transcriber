@@ -253,6 +253,7 @@ private func speakerTurn(_ line: String) -> (time: String?, who: String, text: S
 final class NotesWindow: NSWindowController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private let outline = NSOutlineView()
     private let text = NSTextView()
+    private let copyButton = NSButton()
     private var groups: [(day: Date, label: String, notes: [Note])] = []
     private var selected: Note?
     private let root: URL
@@ -299,11 +300,37 @@ final class NotesWindow: NSWindowController, NSOutlineViewDataSource, NSOutlineV
         text.autoresizingMask = [.width]
         text.textContainer?.widthTracksTextView = true
 
+        // The button floats over the note instead of sitting in a toolbar, so
+        // it stays beside the text it copies however the split is dragged.
+        let reader = NSView()
+        textScroll.translatesAutoresizingMaskIntoConstraints = false
+        reader.addSubview(textScroll)
+
+        copyButton.image = copyIcon
+        copyButton.bezelStyle = .accessoryBarAction
+        copyButton.imagePosition = .imageOnly
+        copyButton.toolTip = "Copy this note to the clipboard"
+        copyButton.target = self
+        copyButton.action = #selector(copyNote)
+        copyButton.isEnabled = false
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        reader.addSubview(copyButton)
+
+        NSLayoutConstraint.activate([
+            textScroll.topAnchor.constraint(equalTo: reader.topAnchor),
+            textScroll.leadingAnchor.constraint(equalTo: reader.leadingAnchor),
+            textScroll.trailingAnchor.constraint(equalTo: reader.trailingAnchor),
+            textScroll.bottomAnchor.constraint(equalTo: reader.bottomAnchor),
+            // Clear of the overlay scroller, and level with the note's title.
+            copyButton.trailingAnchor.constraint(equalTo: reader.trailingAnchor, constant: -22),
+            copyButton.topAnchor.constraint(equalTo: reader.topAnchor, constant: 14),
+        ])
+
         let split = NSSplitView()
         split.isVertical = true
         split.dividerStyle = .thin
         split.addArrangedSubview(listScroll)
-        split.addArrangedSubview(textScroll)
+        split.addArrangedSubview(reader)
         split.autoresizingMask = [.width, .height]
         split.frame = window!.contentView!.bounds
         window?.contentView?.addSubview(split)
@@ -327,6 +354,30 @@ final class NotesWindow: NSWindowController, NSOutlineViewDataSource, NSOutlineV
         text.scroll(NSPoint.zero)
         window?.title = note.title
         window?.subtitle = note.time + " · " + note.length
+        copyButton.isEnabled = true
+    }
+
+    /// The whole note as it was written, because what you paste into Slack or a
+    /// ticket is the markdown, not the styling this window puts on top of it.
+    @objc private func copyNote() {
+        guard let note = selected,
+              let md = try? String(contentsOf: note.url, encoding: .utf8) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        flashCopied()
+    }
+
+    /// The clipboard gives no sign that it took anything, so the button says so.
+    private func flashCopied() {
+        copyButton.image = NSImage(systemSymbolName: "checkmark",
+                                   accessibilityDescription: "Copied")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.copyButton.image = self?.copyIcon
+        }
+    }
+
+    private var copyIcon: NSImage? {
+        NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy this note")
     }
 
     // ── outline plumbing ────────────────────────────────────────────────
